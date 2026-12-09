@@ -591,6 +591,60 @@ static uint32_t raise_sensor_fps(uint32_t fps)
 	return prev;
 }
 
+/* Live LOWER of the sensor itself (opt-in, WAYBEAM_LIVE_SENSOR_LOWER=1 in
+ * the environment): a live video0.fps write below the programmed rate
+ * re-programs the sensor and lengthens the exposure cap to the new frame
+ * period (program_sensor_fps caps AFTER the rate drops), instead of keeping
+ * the sensor at its rate and dropping frames in the bind.  That is what
+ * makes a lower rate brighter in the dark: 90 -> 60 lets AE expose up to
+ * 16.6 ms instead of 11.1.  Only the live write path (apply_fps_live) does
+ * this: the idle and output-disable drops still decimate and never touch
+ * the sensor.  Not below WAYBEAM_LIVE_SENSOR_LOWER_MIN (default 30) fps,
+ * never on a fallback rate, and once refused, decimation from then on.
+ * Returns the sensor rate before the call, for a rollback (0 = untouched). */
+#define LIVE_SENSOR_LOWER_MIN_DEFAULT 30u
+
+static uint32_t live_sensor_lower_min(void)
+{
+	static int init;
+	static uint32_t min_fps; /* 0 = feature off */
+
+	if (!init) {
+		const char *on = getenv("WAYBEAM_LIVE_SENSOR_LOWER");
+		const char *mn = getenv("WAYBEAM_LIVE_SENSOR_LOWER_MIN");
+
+		init = 1;
+		if (on && on[0] == '1') {
+			min_fps = mn ? (uint32_t)strtoul(mn, NULL, 10) : 0;
+			if (min_fps == 0)
+				min_fps = LIVE_SENSOR_LOWER_MIN_DEFAULT;
+			fprintf(stderr, "> Live sensor lower on, down to %u fps\n",
+				min_fps);
+		}
+	}
+	return min_fps;
+}
+
+static uint32_t lower_sensor_fps(uint32_t fps)
+{
+	static int refused;
+	Star6ePipelineState *ps = g_star6e_control_ctx.pipeline;
+	const uint32_t min_fps = live_sensor_lower_min();
+	uint32_t prev;
+
+	if (!min_fps || !ps || refused || ps->sensor.fps_fallback ||
+	    ps->sensor.fps == 0 || fps >= ps->sensor.fps || fps < min_fps)
+		return 0;
+	prev = ps->sensor.fps;
+	if (program_sensor_fps(fps) != 0) {
+		refused = 1;
+		fprintf(stderr, "> Sensor refused %u fps; staying at %u, "
+			"bind-only\n", fps, prev);
+		return 0;
+	}
+	return prev;
+}
+
 /* The RTP clock follows the delivered rate: video ticks per frame are 90 kHz
  * / fps, so a live change must re-derive them or the media clock runs at
  * startup-rate speed (x1.67 after 60 -> 100).  The encode thread reads the
@@ -760,8 +814,14 @@ static int apply_fps_live(uint32_t fps)
 	 * the caller's write rate: exactly the storm the spacing gate exists
 	 * to absorb.  Compare the delivered fps instead of trusting ret. */
 	uint32_t before = g_star6e_control_ctx.delivered_fps;
+	uint32_t lowered_from = lower_sensor_fps(fps);
 	int ret = apply_fps(fps);
 
+	/* A failed apply puts a lowered sensor back (and its shorter cap,
+	 * first: program_sensor_fps orders a raise that way), then rebinds at
+	 * the rate it runs again: apply_fps's own restore bound the lowered one. */
+	if (ret != 0 && lowered_from)
+		fps_apply_failed(lowered_from, g_star6e_control_ctx.sensor_fps);
 	if (ret == 0 && g_star6e_control_ctx.delivered_fps != before)
 		(void)request_idr_bootstrap();
 	return ret;
