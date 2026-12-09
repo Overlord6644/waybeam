@@ -592,10 +592,10 @@ static uint32_t raise_sensor_fps(uint32_t fps)
  * makes a lower rate brighter in the dark: 90 -> 60 lets AE expose up to
  * 16.6 ms instead of 11.1.  Only the live write path (apply_fps_live) does
  * this: the idle and output-disable drops still decimate and never touch
- * the sensor.  Not below WAYBEAM_LIVE_SENSOR_LOWER_MIN (default 30) fps,
+ * the sensor.  Not below WAYBEAM_LIVE_SENSOR_LOWER_MIN (default 5) fps,
  * never on a fallback rate, and once refused, decimation from then on.
  * Returns the sensor rate before the call, for a rollback (0 = untouched). */
-#define LIVE_SENSOR_LOWER_MIN_DEFAULT 30u
+#define LIVE_SENSOR_LOWER_MIN_DEFAULT 5u
 
 static uint32_t live_sensor_lower_min(void)
 {
