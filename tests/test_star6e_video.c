@@ -395,6 +395,63 @@ static int test_star6e_video_sidecar_ext(void)
 	return failures;
 }
 
+/* RTP_SIDECAR_FLAG_PRE: a subscriber that sets RTP_SIDECAR_SUB_WANT_PRE gets
+ * the early FRAME (base only, same frame_id as the normal one) and then the
+ * normal FRAME; a classic subscriber gets the normal FRAME only. */
+static int test_sidecar_pre(void)
+{
+	RtpSidecarSender sender;
+	RtpSidecarSubscribe sub = {0};
+	struct sockaddr_in to;
+	uint16_t sidecar_port = 0, pre_port = 0, old_port = 0;
+	int pre_sock, old_sock, failures = 0;
+	uint8_t buf[128];
+	const RtpSidecarFrame *f = (const RtpSidecarFrame *)buf;
+	uint64_t id_pre;
+	ssize_t n;
+
+	CHECK("pre reserve port", reserve_udp_port(&sidecar_port) == 0);
+	pre_sock = create_udp_receiver(&pre_port);
+	old_sock = create_udp_receiver(&old_port);
+	CHECK("pre sockets", pre_sock >= 0 && old_sock >= 0);
+	CHECK("pre sender init", rtp_sidecar_sender_init(&sender, sidecar_port) == 0);
+	memset(&to, 0, sizeof(to));
+	to.sin_family = AF_INET;
+	to.sin_port = htons(sidecar_port);
+	to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	sub.magic = htonl(RTP_SIDECAR_MAGIC);
+	sub.version = RTP_SIDECAR_VERSION;
+	sub.msg_type = RTP_SIDECAR_MSG_SUBSCRIBE;
+	sendto(old_sock, &sub, sizeof(sub), 0, (struct sockaddr *)&to, sizeof(to));
+	sub._pad[0] = RTP_SIDECAR_SUB_WANT_PRE;
+	sendto(pre_sock, &sub, sizeof(sub), 0, (struct sockaddr *)&to, sizeof(to));
+	usleep(10000);
+	rtp_sidecar_poll(&sender);
+
+	rtp_sidecar_send_pre(&sender, 7, 9000, 40, 1111, 2222);
+	rtp_sidecar_send_frame(&sender, 7, 9000, 40, 3, 1111, 2222, NULL);
+
+	n = recv(pre_sock, buf, sizeof(buf), 0);
+	CHECK("pre first is early", n == (ssize_t)sizeof(RtpSidecarFrame) &&
+		(f->flags & RTP_SIDECAR_FLAG_PRE) && ntohs(f->seq_count) == 0 &&
+		f->last_pkt_send_us == 0 && ntohl(f->rtp_timestamp) == 9000);
+	memcpy(&id_pre, &f->frame_id, sizeof(id_pre));
+	n = recv(pre_sock, buf, sizeof(buf), 0);
+	CHECK("pre then normal", n == (ssize_t)sizeof(RtpSidecarFrame) &&
+		!(f->flags & RTP_SIDECAR_FLAG_PRE) && ntohs(f->seq_count) == 3 &&
+		!memcmp(&id_pre, &f->frame_id, sizeof(id_pre)));
+	n = recv(old_sock, buf, sizeof(buf), 0);
+	CHECK("classic gets normal only", n == (ssize_t)sizeof(RtpSidecarFrame) &&
+		!(f->flags & RTP_SIDECAR_FLAG_PRE));
+	n = recv(old_sock, buf, sizeof(buf), MSG_DONTWAIT);
+	CHECK("classic nothing more", n < 0);
+
+	rtp_sidecar_sender_close(&sender);
+	close(pre_sock);
+	close(old_sock);
+	return failures;
+}
+
 /* Wire-layout test: rtp_sidecar_send_frame_transport with all four
  * combinations of {enc_info, transport_info} = {NULL, set}.  Verifies:
  *   - the transport trailer always lands at the right byte offset, in
@@ -549,5 +606,6 @@ int test_star6e_video(void)
 	failures += test_star6e_video_fec_payload_derived();
 	failures += test_star6e_video_sidecar_ext();
 	failures += test_star6e_video_sidecar_transport_layouts();
+	failures += test_sidecar_pre();
 	return failures;
 }

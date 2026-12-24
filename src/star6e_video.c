@@ -5,8 +5,58 @@
 #include "rtp_session.h"
 #include "timing.h"
 
+#include <dlfcn.h>
 #include <stdio.h>
 #include <string.h>
+
+/* The sidecar contract wants capture_us on CLOCK_MONOTONIC.  The MI PTS of
+ * an encoded pack is on the MI_SYS timebase, which need not be: map it with
+ * an offset sampled against MI_SYS_GetCurPts() (as cv610_capture_us_from_pts
+ * does with its SDK), re-sampled every 10 s so a slow drift between the two
+ * clocks cannot grow.  MI_SYS_GetCurPts is looked up at run time: the host
+ * tests have no MI library, and there the raw PTS is used if it is within a
+ * second of CLOCK_MONOTONIC (the clocks are then the same), else 0, the
+ * contract's "not available", rather than a time on the wrong base. */
+typedef int (*star6e_get_cur_pts_fn)(unsigned long long *);
+
+static uint64_t star6e_capture_us_from_pts(uint64_t pts)
+{
+	static int looked;
+	static star6e_get_cur_pts_fn get_cur_pts;
+	static int64_t offset;
+	static uint64_t sampled_us;
+	uint64_t now = wb_monotonic_us();
+	int64_t mono;
+
+	if (!pts)
+		return 0;
+	if (!looked) {
+		/* already loaded by star6e_mi.c: this only takes a reference */
+		void *sys = dlopen("libmi_sys.so", RTLD_NOW);
+
+		looked = 1;
+		if (sys)
+			get_cur_pts = (star6e_get_cur_pts_fn)dlsym(sys, "MI_SYS_GetCurPts");
+	}
+	if (get_cur_pts && (!sampled_us || now - sampled_us > 10000000ULL)) {
+		unsigned long long cur = 0;
+		uint64_t before = wb_monotonic_us();
+
+		if (get_cur_pts(&cur) == 0 && cur) {
+			uint64_t after = wb_monotonic_us();
+
+			offset = (int64_t)(before + (after - before) / 2) - (int64_t)cur;
+			sampled_us = after;
+		}
+	}
+	if (sampled_us)
+		mono = (int64_t)pts + offset;
+	else if ((int64_t)(now - pts) > -1000000 && (int64_t)(now - pts) < 1000000)
+		mono = (int64_t)pts;
+	else
+		return 0;
+	return mono > 0 && (uint64_t)mono <= now ? (uint64_t)mono : 0;
+}
 
 typedef struct {
 	RtpPacketizerState *rtp;
@@ -125,7 +175,13 @@ size_t star6e_video_send_frame(Star6eVideoState *state,
 			seq_before = state->rtp_state.seq;
 			ready_us = wb_monotonic_us();
 			capture_us = (stream->count > 0 && stream->packet)
-				? stream->packet[0].timestamp : 0;
+				? star6e_capture_us_from_pts(
+					stream->packet[0].timestamp) : 0;
+			/* to a ground that shows slices as they come: the
+			 * times before the first packet of this frame */
+			rtp_sidecar_send_pre(&state->sidecar,
+				state->rtp_state.ssrc, frame_rtp_ts,
+				seq_before, capture_us, ready_us);
 		}
 
 		total_bytes = star6e_output_send_frame(output, stream,

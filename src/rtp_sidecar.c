@@ -64,7 +64,7 @@ static int addr_eq(const struct sockaddr_in *a, const struct sockaddr_in *b)
 /* Claim or refresh the slot for src. Returns 1 if this is a NEW
  * subscriber (for logging), 0 on refresh or table-full drop. */
 static int sub_refresh_at(RtpSidecarSender *s, const struct sockaddr_in *src,
-	uint64_t now)
+	uint64_t now, int want_pre)
 {
 	RtpSidecarSub *free_slot = NULL;
 
@@ -73,6 +73,8 @@ static int sub_refresh_at(RtpSidecarSender *s, const struct sockaddr_in *src,
 		if (slot_live_at(sub, now)) {
 			if (addr_eq(&sub->addr, src)) {
 				sub->expires_us = now + RTP_SIDECAR_SUB_TTL_US;
+				if (want_pre >= 0)
+					sub->want_pre = (uint8_t)want_pre;
 				return 0;
 			}
 		} else if (!free_slot) {
@@ -91,6 +93,7 @@ static int sub_refresh_at(RtpSidecarSender *s, const struct sockaddr_in *src,
 	}
 	free_slot->addr       = *src;
 	free_slot->expires_us = now + RTP_SIDECAR_SUB_TTL_US;
+	free_slot->want_pre   = want_pre > 0;
 	return 1;
 }
 
@@ -121,6 +124,12 @@ int rtp_sidecar_sender_init(RtpSidecarSender *s, uint16_t sidecar_port)
 
 	int one = 1;
 	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+	/* DSCP EF / WMM voice: SYNC_RESP must not queue behind the video on
+	 * the radio, or the clock offset the ground derives from it is biased
+	 * by half the extra wait.  Best effort: no error if refused. */
+	int tos = 0xB8;
+	setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
 
 	/* Non-blocking: poll() in the encode loop must never stall */
 	int flags = fcntl(fd, F_GETFL, 0);
@@ -204,8 +213,11 @@ void rtp_sidecar_poll(RtpSidecarSender *s)
 		switch (msg_type) {
 
 		case RTP_SIDECAR_MSG_SUBSCRIBE:
-			/* Any subscribe (including keepalive) refreshes the TTL */
-			if (sub_refresh_at(s, &src, now))
+			/* Any subscribe (including keepalive) refreshes the TTL;
+			 * byte 6 says whether it wants early FRAMEs (an 8-byte
+			 * subscribe carries it; a short one keeps the old ask) */
+			if (sub_refresh_at(s, &src, now, n >= 7 ?
+			    !!(buf[6] & RTP_SIDECAR_SUB_WANT_PRE) : -1))
 				fprintf(stderr, "[sidecar] probe subscribed from %s:%u\n",
 				        inet_ntoa(src.sin_addr), ntohs(src.sin_port));
 			break;
@@ -229,7 +241,7 @@ void rtp_sidecar_poll(RtpSidecarSender *s)
 				sendto(s->fd, &resp, sizeof(resp), MSG_DONTWAIT,
 				       (struct sockaddr *)&src, src_len);
 				/* Also refresh subscriber so sync acts as keepalive */
-				sub_refresh_at(s, &src, now);
+				sub_refresh_at(s, &src, now, -1);
 			}
 			break;
 
@@ -375,6 +387,41 @@ static int send_frame_impl(RtpSidecarSender *s,
 			fprintf(stderr, "[sidecar] sendto: %s\n", strerror(errno));
 			rc = -1;
 		}
+	}
+	return rc;
+}
+
+int rtp_sidecar_send_pre(RtpSidecarSender *s,
+	uint32_t ssrc, uint32_t rtp_ts, uint16_t seq_first,
+	uint64_t capture_us, uint64_t frame_ready_us)
+{
+	RtpSidecarFrame frame;
+	uint64_t now;
+	int rc = 0;
+
+	if (!s || s->fd < 0)
+		return 0;
+	now = wb_monotonic_us();
+	memset(&frame, 0, sizeof(frame));
+	frame.magic          = htonl(RTP_SIDECAR_MAGIC);
+	frame.version        = RTP_SIDECAR_VERSION;
+	frame.msg_type       = RTP_SIDECAR_MSG_FRAME;
+	frame.flags          = RTP_SIDECAR_FLAG_PRE;
+	frame.ssrc           = htonl(ssrc);
+	frame.rtp_timestamp  = htonl(rtp_ts);
+	frame.frame_id       = sidecar_htobe64(s->frame_id); /* the next FRAME's */
+	frame.frame_ready_us = sidecar_htobe64(frame_ready_us);
+	frame.seq_first      = htons(seq_first);
+	frame.capture_us     = sidecar_htobe64(capture_us);
+	for (int i = 0; i < RTP_SIDECAR_MAX_SUBS; i++) {
+		if (!slot_live_at(&s->subs[i], now) || !s->subs[i].want_pre)
+			continue;
+		if (sendto(s->fd, &frame, sizeof(frame), MSG_DONTWAIT,
+		    (struct sockaddr *)&s->subs[i].addr,
+		    sizeof(s->subs[i].addr)) < 0 &&
+		    errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOBUFS &&
+		    errno != ENETUNREACH && errno != EHOSTUNREACH && errno != ENETDOWN)
+			rc = -1;
 	}
 	return rc;
 }

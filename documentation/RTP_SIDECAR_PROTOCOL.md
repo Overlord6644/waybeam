@@ -135,6 +135,31 @@ then sets TRUNCATED — still exactly one `sendto` per frame per subscriber. Mod
 semantics live in the detector plugin (see the detect plugin boundary) and in the
 consumer's `model_id` table.
 
+## Early FRAME (0x20, PRE) — capture time before the picture
+
+A ground station that shows a picture slice by slice needs the capture time
+when the first slice arrives, but the normal FRAME leaves after the last RTP
+packet.  A subscriber asks for an early copy by setting bit 0
+(`RTP_SIDECAR_SUB_WANT_PRE`) of byte 6 (`_pad[0]`) of its 8-byte SUBSCRIBE.
+It then gets, for every frame:
+
+1. just before the frame's first RTP packet, a 52-byte FRAME with flag `0x20`,
+   no trailer, `seq_count = 0`, `last_pkt_send_us = 0`, and the `frame_id`,
+   `rtp_timestamp`, `capture_us` and `frame_ready_us` of that frame;
+2. after the last packet, the normal FRAME, unchanged (same `frame_id`).
+
+A SUBSCRIBE without the bit, or from an older probe, gets the normal FRAME
+only.  An older sender ignores the byte: the subscriber then sees no `0x20`
+FRAME and must use the normal one.  SYNC_REQ refreshes a slot without
+changing its choice.
+
+The sidecar socket sends with IP TOS `0xB8` (DSCP EF, WMM voice), so a
+SYNC_RESP does not queue behind the video on the radio and bias the offset.
+
+On star6e, `capture_us` is the pack PTS mapped to CLOCK_MONOTONIC through an
+offset sampled against `MI_SYS_GetCurPts()` every 10 s (the raw PTS is on the
+MI timebase; 0 when it cannot be mapped).
+
 ## Compatibility
 
 All FRAME consumers must be tolerant of appended unknown-flag trailers: walk the

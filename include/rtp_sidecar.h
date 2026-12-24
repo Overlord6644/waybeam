@@ -51,6 +51,18 @@
 #define RTP_SIDECAR_FLAG_ATTITUDE       0x08 /* attitude trailer follows */
 #define RTP_SIDECAR_FLAG_DETECT         0x10 /* detection trailer follows (LAST,
                                               * variable-length — see below)   */
+#define RTP_SIDECAR_FLAG_PRE            0x20 /* early FRAME: sent BEFORE the
+                                              * frame's first RTP packet, base
+                                              * struct only, seq_count and
+                                              * last_pkt_send_us 0.  Only to
+                                              * subscribers that asked for it
+                                              * (RTP_SIDECAR_SUB_WANT_PRE); the
+                                              * normal FRAME still follows,
+                                              * same frame_id. */
+
+/* RtpSidecarSubscribe._pad[0] bits.  Old senders ignore the byte, so a
+ * subscriber that asks gets the normal FRAME only and must cope. */
+#define RTP_SIDECAR_SUB_WANT_PRE        0x01 /* also send RTP_SIDECAR_FLAG_PRE */
 
 /* DETECT trailer (protocols/rtp-sidecar.md).  Variable length, always the last
  * trailer so the fixed ones keep computable offsets.  The host serialises the
@@ -89,7 +101,7 @@ typedef struct {
 	uint32_t magic;          /* RTP_SIDECAR_MAGIC                          */
 	uint8_t  version;        /* RTP_SIDECAR_VERSION                        */
 	uint8_t  msg_type;       /* RTP_SIDECAR_MSG_SUBSCRIBE                  */
-	uint8_t  _pad[2];
+	uint8_t  _pad[2];        /* [0]: RTP_SIDECAR_SUB_WANT_PRE; 0 = classic */
 } RtpSidecarSubscribe;       /* 8 bytes */
 
 /**
@@ -341,6 +353,7 @@ typedef struct {
 	struct sockaddr_in addr;           /* consumer address                 */
 	uint64_t           expires_us;     /* slot expiry (monotonic µs)       */
 	                                   /*   0 = slot free                  */
+	uint8_t            want_pre;       /* asked for RTP_SIDECAR_FLAG_PRE   */
 } RtpSidecarSub;
 
 typedef struct {
@@ -436,6 +449,18 @@ int rtp_sidecar_send_frame_full(RtpSidecarSender *s,
 	const RtpSidecarEncInfo *enc_info,
 	const RtpSidecarTransportInfo *transport_info,
 	const RtpSidecarAttitudeInfo *attitude_info);
+
+/**
+ * Early FRAME (RTP_SIDECAR_FLAG_PRE) to the subscribers that asked for it.
+ * Call just BEFORE the frame's first RTP packet: a ground station that shows
+ * a picture slice by slice then knows its capture time from the first slice
+ * on.  Carries the base struct only, with the frame_id the normal FRAME that
+ * follows will carry; seq_count and last_pkt_send_us are 0.
+ * Returns 0 (sent, nobody asked, or disabled), -1 on send error.
+ */
+int rtp_sidecar_send_pre(RtpSidecarSender *s,
+	uint32_t ssrc, uint32_t rtp_ts, uint16_t seq_first,
+	uint64_t capture_us, uint64_t frame_ready_us);
 
 /**
  * Same as rtp_sidecar_send_frame_full but optionally appends the opaque DETECT
