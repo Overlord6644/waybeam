@@ -396,6 +396,8 @@ int rtp_sidecar_send_pre(RtpSidecarSender *s,
 	uint64_t capture_us, uint64_t frame_ready_us)
 {
 	RtpSidecarFrame frame;
+	uint8_t buf[sizeof(RtpSidecarFrame) + sizeof(RtpSidecarSensorWire)];
+	size_t len = sizeof(frame);
 	uint64_t now;
 	int rc = 0;
 
@@ -413,10 +415,20 @@ int rtp_sidecar_send_pre(RtpSidecarSender *s,
 	frame.frame_ready_us = sidecar_htobe64(frame_ready_us);
 	frame.seq_first      = htons(seq_first);
 	frame.capture_us     = sidecar_htobe64(capture_us);
+	if (s->exposure_us || s->readout_us) {
+		RtpSidecarSensorWire w;
+
+		w.exposure_us = htonl(s->exposure_us);
+		w.readout_us = htonl(s->readout_us);
+		frame.flags |= RTP_SIDECAR_FLAG_SENSOR;
+		memcpy(buf + sizeof(frame), &w, sizeof(w));
+		len += sizeof(w);
+	}
+	memcpy(buf, &frame, sizeof(frame));
 	for (int i = 0; i < RTP_SIDECAR_MAX_SUBS; i++) {
 		if (!slot_live_at(&s->subs[i], now) || !s->subs[i].want_pre)
 			continue;
-		if (sendto(s->fd, &frame, sizeof(frame), MSG_DONTWAIT,
+		if (sendto(s->fd, buf, len, MSG_DONTWAIT,
 		    (struct sockaddr *)&s->subs[i].addr,
 		    sizeof(s->subs[i].addr)) < 0 &&
 		    errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOBUFS &&
@@ -424,6 +436,14 @@ int rtp_sidecar_send_pre(RtpSidecarSender *s,
 			rc = -1;
 	}
 	return rc;
+}
+
+void rtp_sidecar_set_sensor(RtpSidecarSender *s, uint32_t exposure_us, uint32_t readout_us)
+{
+	if (!s)
+		return;
+	s->exposure_us = exposure_us;
+	s->readout_us = readout_us;
 }
 
 int rtp_sidecar_send_frame_full(RtpSidecarSender *s,
