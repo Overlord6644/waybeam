@@ -19,6 +19,35 @@
  * contract's "not available", rather than a time on the wrong base. */
 typedef int (*star6e_get_cur_pts_fn)(unsigned long long *);
 
+/* The AE's current shutter, for the sidecar's early FRAME (the latency
+ * figure adds half of it: the light of row 0 is on average that much older
+ * than its capture).  MI_ISP_AE_QueryExposureInfo, looked up at run time as
+ * MI_SYS_GetCurPts is (none on the host: 0, "not known"); its struct is
+ * star6e_controls.c's AeExpoInfo_t, of which only the long exposure's
+ * shutter is read: two ints, then FNx10, sensor gain, ISP gain, US. */
+typedef int (*star6e_ae_query_fn)(uint32_t, void *);
+
+static uint32_t star6e_ae_shutter_us(void)
+{
+	static int looked;
+	static star6e_ae_query_fn query;
+	union { uint32_t w[256]; uint8_t b[1024]; } info;
+
+	if (!looked) {
+		void *isp = dlopen("libmi_isp.so", RTLD_NOW);
+
+		looked = 1;
+		if (isp)
+			query = (star6e_ae_query_fn)dlsym(isp, "MI_ISP_AE_QueryExposureInfo");
+	}
+	if (!query)
+		return 0;
+	memset(&info, 0, sizeof(info));
+	if (query(0, &info) != 0)
+		return 0;
+	return info.w[5] < 1000000 ? info.w[5] : 0;
+}
+
 static uint64_t star6e_capture_us_from_pts(uint64_t pts)
 {
 	static int looked;
@@ -167,6 +196,14 @@ size_t star6e_video_send_frame(Star6eVideoState *state,
 		rtp_sidecar_poll(&state->sidecar);
 		sidecar_active = rtp_sidecar_is_subscribed(&state->sidecar);
 		if (sidecar_active) {
+			static uint64_t ae_at;
+			uint64_t t = wb_monotonic_us();
+
+			if (t - ae_at >= 500000) { /* the shutter moves slowly */
+				ae_at = t;
+				rtp_sidecar_set_sensor(&state->sidecar,
+					star6e_ae_shutter_us(), 0);
+			}
 			frame_rtp_ts = state->rtp_state.timestamp;
 			seq_before = state->rtp_state.seq;
 			ready_us = wb_monotonic_us();

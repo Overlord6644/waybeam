@@ -62,6 +62,13 @@
                                               * normal FRAME still follows,
                                               * same frame_id. */
 
+#define RTP_SIDECAR_FLAG_SENSOR         0x40 /* sensor trailer follows: on the
+                                              * early FRAME only (base +
+                                              * RtpSidecarSensorWire), which
+                                              * has no other trailer, so the
+                                              * normal FRAME's offsets and
+                                              * DETECT-last stay as they are */
+
 /* RtpSidecarSubscribe._pad[0] bits.  Old senders ignore the byte, so a
  * subscriber that asks gets the normal FRAME only and must cope. */
 #define RTP_SIDECAR_SUB_WANT_PRE        0x01 /* also send RTP_SIDECAR_FLAG_PRE */
@@ -377,7 +384,27 @@ typedef struct {
 	                                    * FRAME fans out to all live slots
 	                                    * (protocols/rtp-sidecar.md) */
 	uint64_t           frame_id;       /* monotonic frame counter          */
+	uint32_t           exposure_us;    /* the sensor's, for the early FRAME:
+	                                    * 0 = not known (rtp_sidecar_set_sensor) */
+	uint32_t           readout_us;
 } RtpSidecarSender;
+
+/**
+ * Sensor trailer - on the early FRAME (RTP_SIDECAR_FLAG_SENSOR), 8 bytes.
+ * capture_us is the frame's start: row 0's exposure ends there, so its light
+ * is on average half the exposure older; each later row's capture is
+ * readout_us * row / height after it.  0 = not known.
+ */
+#pragma pack(push, 1)
+typedef struct {
+	uint32_t exposure_us;    /* the AE's current shutter                   */
+	uint32_t readout_us;     /* row 0 to the last row                      */
+} RtpSidecarSensorWire;      /* 8 bytes */
+#pragma pack(pop)
+
+/* What the early FRAME tells of the sensor from now on (the AE's shutter,
+ * looked up a few times a second by the pipeline; 0 = not known). */
+void rtp_sidecar_set_sensor(RtpSidecarSender *s, uint32_t exposure_us, uint32_t readout_us);
 
 /* True iff the sidecar socket is open AND a probe is currently subscribed.
  * Producer hot path uses this to gate transport-pressure observation —
